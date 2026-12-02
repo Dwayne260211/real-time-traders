@@ -16,7 +16,7 @@ const SUB = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
-function mock(o: { profile?: Record<string, unknown>; customer?: string | null; sub?: Record<string, unknown> } = {}) {
+function mock(o: { profile?: Record<string, unknown>; customer?: string | null; sub?: Record<string, unknown>; subError?: boolean } = {}) {
   const calls: { url: string; method: string; body: string }[] = [];
   const applied: any[] = [];
   const env: Record<string, string> = { SUPABASE_URL: SUPA, SUPABASE_SERVICE_ROLE_KEY: "svc", SUPABASE_ANON_KEY: "anon",
@@ -36,7 +36,10 @@ function mock(o: { profile?: Record<string, unknown>; customer?: string | null; 
     if (url === `${SUPA}/rest/v1/rpc/apply_membership`) { const a = JSON.parse(body); applied.push(a); return res(200, a.p_status === "active" ? a.p_tier : "free"); }
     if (url.startsWith(`${SUPA}/rest/v1/rpc/`)) return res(200, null);
     if (url.startsWith("https://api.stripe.com/v1/prices")) return res(200, { data: [{ id: "price_s", active: true }] });
-    if (url.startsWith("https://api.stripe.com/v1/subscriptions/")) return res(200, o.sub ?? SUB());
+    if (url.startsWith("https://api.stripe.com/v1/subscriptions/")) {
+      if (o.subError) return res(500, { error: { message: "unavailable" } });
+      return res(200, o.sub ?? SUB());
+    }
     if (url === "https://api.stripe.com/v1/customers") return res(200, { id: "cus_new" });
     if (url === "https://api.stripe.com/v1/checkout/sessions") return res(200, { id: "cs_1", url: "https://checkout.stripe.com/c/pay/cs_1" });
     if (url === "https://api.stripe.com/v1/billing_portal/sessions") return res(200, { url: "https://billing.stripe.com/p/session/x" });
@@ -52,6 +55,7 @@ async function hook(type: string, obj: Record<string, unknown>) {
   return new Request("https://fn.test", { method: "POST", body: payload,
     headers: { "stripe-signature": `t=${t},v1=${await hmacSha256Hex("whsec_t", `${t}.${payload}`)}` } });
 }
+const recorded = (calls: { url: string }[]) => calls.some((c) => c.url.endsWith("/rpc/record_stripe_event"));
 
 Deno.test("checkout: signed-out users are refused", async () => {
   const { ctx } = mock();
@@ -95,10 +99,11 @@ Deno.test("portal: uses the RTT portal configuration", async () => {
 });
 
 Deno.test("webhook: checkout.session.completed (subscription) sets tier, status and period end", async () => {
-  const { ctx, applied } = mock();
+  const { ctx, applied, calls } = mock();
   const r = await webhook(await hook("checkout.session.completed", { id: "cs_1", mode: "subscription", subscription: "sub_1", metadata: { app: "rtt" } }), ctx);
   assertEquals((await r.json()).result, "silver");
   assertEquals(applied[0].p_tier, "silver");
+  assert(recorded(calls), "RTT events are still recorded for idempotency");
   assertEquals(applied[0].p_status, "active");
   assertEquals(applied[0].p_period_end, new Date(1900000000 * 1000).toISOString());
 });
@@ -110,12 +115,14 @@ Deno.test("webhook: plan switch, cancellation and deletion are re-read from Stri
   m = mock({ sub: SUB({ status: "canceled" }) });
   const r = await webhook(await hook("customer.subscription.deleted", { id: "sub_1" }), m.ctx);
   assertEquals((await r.json()).result, "free");
+  assert(recorded(m.calls), "RTT subscription events are still recorded");
 });
 
 Deno.test("webhook: invoice.payment_failed syncs the (past_due) subscription", async () => {
   const m = mock({ sub: SUB({ status: "past_due" }) });
   await webhook(await hook("invoice.payment_failed", { id: "in_1", subscription: "sub_1" }), m.ctx);
   assertEquals(m.applied[0].p_status, "past_due");
+  assert(recorded(m.calls), "RTT invoice events are still recorded");
 });
 
 Deno.test("webhook: other apps' subscriptions on the shared Stripe account are ignored", async () => {
@@ -123,8 +130,11 @@ Deno.test("webhook: other apps' subscriptions on the shared Stripe account are i
   const r = await webhook(await hook("customer.subscription.created", { id: "sub_x" }), m.ctx);
   assertEquals((await r.json()).result, "ignored_other_app");
   assertEquals(m.applied.length, 0);
+  assert(!recorded(m.calls), "non-RTT events must not be written to stripe_events");
   const r2 = await webhook(await hook("checkout.session.completed", { id: "cs_x", mode: "payment", client_reference_id: USER }), m.ctx);
-  assertEquals((await r2.json()).result, "ignored");
+  assertEquals(r2.status, 200);
+  assertEquals((await r2.json()).result, "ignored_other_app");
+  assert(!recorded(m.calls));
 });
 
 Deno.test("webhook: only allowlisted RTT lookup keys count, even if metadata claims app=rtt", async () => {
@@ -132,10 +142,102 @@ Deno.test("webhook: only allowlisted RTT lookup keys count, even if metadata cla
   const r = await webhook(await hook("customer.subscription.updated", { id: "sub_1" }), m.ctx);
   assertEquals((await r.json()).result, "ignored_other_app");
   assertEquals(m.applied.length, 0);
+  assert(!recorded(m.calls), "non-RTT events must not be written to stripe_events");
 });
 
 Deno.test("checkout: hire payments carry app=rtt and the REALTIMETRADERS descriptor suffix", async () => {
   const src = await Deno.readTextFile(new URL("../create-checkout-session/handler.ts", import.meta.url));
   assertMatch(src, /statement_descriptor_suffix: "REALTIMETRADERS"/);
   assertMatch(src, /metadata: \{ app: "rtt", booking_id/);
+});
+
+Deno.test("webhook: other-app subscription checkout is acknowledged without a database write", async () => {
+  const m = mock();
+  const r = await webhook(await hook("checkout.session.completed", {
+    id: "cs_hw", mode: "subscription", subscription: "sub_hw", metadata: { userId: USER },
+  }), m.ctx);
+  assertEquals(r.status, 200);
+  assertEquals((await r.json()).result, "ignored_other_app");
+  assertEquals(m.applied.length, 0);
+  assert(!recorded(m.calls));
+});
+
+Deno.test("webhook: invoice.payment_failed for another app is 200 and writes nothing", async () => {
+  const m = mock({ sub: { id: "sub_x", customer: "cus_x", status: "past_due", metadata: { userId: "x" }, items: { data: [{ price: { id: "p_hw", lookup_key: null } }] } } });
+  const r = await webhook(await hook("invoice.payment_failed", { id: "in_x", subscription: "sub_x" }), m.ctx);
+  assertEquals(r.status, 200);
+  assertEquals((await r.json()).result, "ignored_other_app");
+  assertEquals(m.applied.length, 0);
+  assert(!recorded(m.calls));
+});
+
+Deno.test("webhook: when the subscription refetch fails, a clearly non-RTT invoice is still 200 and writes nothing", async () => {
+  const m = mock({ subError: true });
+  const r = await webhook(await hook("invoice.payment_failed", {
+    id: "in_x", subscription: {
+      id: "sub_x", metadata: {}, items: { data: [{ price: { id: "p_hw", lookup_key: "hopewick_plus_monthly" } }] },
+    },
+  }), m.ctx);
+  assertEquals(r.status, 200);
+  assertEquals((await r.json()).result, "ignored_other_app");
+  assertEquals(m.applied.length, 0);
+  assert(!recorded(m.calls));
+});
+
+Deno.test("webhook: when the subscription refetch fails and ownership is unknown, Stripe can retry", async () => {
+  const m = mock({ subError: true });
+  const r = await webhook(await hook("customer.subscription.updated", { id: "sub_1", metadata: {} }), m.ctx);
+  assertEquals(r.status, 500);
+  assertEquals(m.applied.length, 0);
+  assert(!recorded(m.calls));
+});
+
+Deno.test("webhook: unhandled other-app invoices are acknowledged without a database write", async () => {
+  const m = mock({ sub: { id: "sub_x", customer: "cus_x", status: "active", metadata: {}, items: { data: [{ price: { id: "p_hw", lookup_key: null } }] } } });
+  const r = await webhook(await hook("invoice.paid", { id: "in_x", subscription: "sub_x" }), m.ctx);
+  assertEquals(r.status, 200);
+  assertEquals((await r.json()).result, "ignored_other_app");
+  assert(!recorded(m.calls));
+  assertEquals(m.applied.length, 0);
+});
+
+Deno.test("webhook: unhandled RTT invoices are still recorded", async () => {
+  const m = mock();
+  const r = await webhook(await hook("invoice.paid", { id: "in_1", subscription: "sub_1" }), m.ctx);
+  assertEquals(r.status, 200);
+  assertEquals((await r.json()).result, "ignored");
+  assert(recorded(m.calls));
+  assertEquals(m.applied.length, 0, "invoice.paid does not apply membership (payment_failed does)");
+});
+
+Deno.test("webhook: customer.updated for a non-RTT customer writes nothing", async () => {
+  const m = mock({ customer: null });
+  const r = await webhook(await hook("customer.updated", { id: "cus_hw", object: "customer", metadata: { userId: "x" } }), m.ctx);
+  assertEquals(r.status, 200);
+  assertEquals((await r.json()).result, "ignored_other_app");
+  assert(!recorded(m.calls));
+});
+
+Deno.test("webhook: customer.updated for an RTT member is still recorded", async () => {
+  const m = mock({ customer: "cus_1" });
+  const r = await webhook(await hook("customer.updated", { id: "cus_1", object: "customer", metadata: { app: "rtt" } }), m.ctx);
+  assertEquals(r.status, 200);
+  assertEquals((await r.json()).result, "ignored");
+  assert(recorded(m.calls));
+});
+
+Deno.test("webhook: charge.succeeded without RTT markers is acknowledged without a database write", async () => {
+  const m = mock();
+  const r = await webhook(await hook("charge.succeeded", { id: "ch_x", customer: "cus_x", metadata: {} }), m.ctx);
+  assertEquals(r.status, 200);
+  assertEquals((await r.json()).result, "ignored_other_app");
+  assert(!recorded(m.calls));
+});
+
+Deno.test("webhook: RTT subscription checkout expiry is still recorded", async () => {
+  const m = mock();
+  const r = await webhook(await hook("checkout.session.expired", { id: "cs_1", mode: "subscription", metadata: { app: "rtt" } }), m.ctx);
+  assertEquals(r.status, 200);
+  assertEquals((await r.json()).result, "ignored");
+  assert(recorded(m.calls));
 });

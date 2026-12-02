@@ -1,5 +1,5 @@
 // Unit tests for member card saving (create-setup-intent, stripe-webhook card events). No network.
-import { assertEquals } from "jsr:@std/assert@1";
+import { assert, assertEquals } from "jsr:@std/assert@1";
 import { Ctx } from "../_shared/context.ts";
 import { hmacSha256Hex } from "../_shared/stripe.ts";
 import { handler as setup } from "../create-setup-intent/handler.ts";
@@ -33,6 +33,8 @@ function ctx(customers: Record<string, string>) {
   return { c, calls };
 }
 
+const recorded = (calls: { url: string }[]) => calls.some((c) => c.url.endsWith("/rpc/record_stripe_event"));
+
 Deno.test("create-setup-intent creates a customer once and returns the client_secret", async () => {
   const { c, calls } = ctx({});
   const res = await setup(new Request("http://x", { method: "POST", headers: { authorization: "Bearer t" }, body: "{}" }), c);
@@ -60,7 +62,32 @@ Deno.test("stripe-webhook setup_intent.succeeded stores only the card summary", 
   const sig = `t=${t},v1=${await hmacSha256Hex("whsec_x", `${t}.${payload}`)}`;
   const res = await webhook(new Request("http://x", { method: "POST", headers: { "stripe-signature": sig }, body: payload }), c);
   assertEquals((await res.json()).result, "card_saved");
+  assert(recorded(calls), "RTT card events are still recorded");
   const row = JSON.parse(calls.find((x) => x.url.includes("member_payment_methods?on_conflict"))!.body);
   assertEquals(row, { user_id: USER, stripe_customer_id: "cus_new", stripe_payment_method_id: "pm_1", brand: "visa", last4: "4242",
     exp_month: 12, exp_year: 2030, livemode: false, updated_at: row.updated_at });
+});
+
+Deno.test("stripe-webhook setup_intent.succeeded without an RTT user is acknowledged without a database write", async () => {
+  const { c, calls } = ctx({});
+  const payload = JSON.stringify({ id: "evt_2", type: "setup_intent.succeeded", data: { object: { id: "seti_hw", payment_method: "pm_x", metadata: {} } } });
+  const t = Math.floor(Date.now() / 1000);
+  const sig = `t=${t},v1=${await hmacSha256Hex("whsec_x", `${t}.${payload}`)}`;
+  const res = await webhook(new Request("http://x", { method: "POST", headers: { "stripe-signature": sig }, body: payload }), c);
+  assertEquals(res.status, 200);
+  assertEquals((await res.json()).result, "ignored_other_app");
+  assert(!recorded(calls));
+  assertEquals(calls.some((x) => x.url.includes("member_payment_methods")), false);
+});
+
+Deno.test("stripe-webhook payment_method.attached for an unknown customer writes nothing", async () => {
+  const { c, calls } = ctx({});
+  const payload = JSON.stringify({ id: "evt_3", type: "payment_method.attached", data: { object: { id: "pm_x", type: "card", customer: "cus_hw", card: { brand: "visa", last4: "4242" } } } });
+  const t = Math.floor(Date.now() / 1000);
+  const sig = `t=${t},v1=${await hmacSha256Hex("whsec_x", `${t}.${payload}`)}`;
+  const res = await webhook(new Request("http://x", { method: "POST", headers: { "stripe-signature": sig }, body: payload }), c);
+  assertEquals(res.status, 200);
+  assertEquals((await res.json()).result, "ignored_other_app");
+  assert(!recorded(calls));
+  assertEquals(calls.some((x) => x.url.includes("member_payment_methods")), false);
 });
